@@ -134,6 +134,149 @@ const ACCESSORIES = {
   bowtie:   { slot: 'neck', name: 'Bow tie', draw: (a) => { const c = a.neck; return `<path d="M32 ${c} L24.5 ${c - 4.5} Q23 ${c} 24.5 ${c + 4.5} Z M32 ${c} L39.5 ${c - 4.5} Q41 ${c} 39.5 ${c + 4.5} Z" fill="#e2463b"/><rect x="29.8" y="${c - 2.3}" width="4.4" height="4.6" rx="1.4" fill="#b8302a"/>`; } },
 };
 
+// ── v1.1 — the buddy catalogue ──────────────────────────────────────────────
+// One place that says which buddies exist, which series each belongs to, whether
+// it is free or paid, and whether it can be picked yet.
+//
+// Why it is separate from BUDDIES above: a test renders every entry of BUDDIES on
+// the page and on the server and compares them, so BUDDIES is exactly the set the
+// app can draw. A buddy therefore joins BUDDIES only once the app can wear it.
+// Everything else lives here, server-side only — which means **a whole new series
+// is one edit in this file, with no app release and no client change.**
+//
+// To add a series: add an entry to SERIES, then CATALOGUE entries naming it.
+// Themes nobody has thought of yet need no code change, only data.
+//
+//   tier  'free'  — included, pickable by anyone
+//         'paid'  — will cost money. Nothing is purchasable yet
+//   state 'live'  — pickable now. MUST also exist in BUDDIES and ANCHOR
+//         'soon'  — shown in the store, not pickable, can be hearted
+//   limited  optional { of: n } — only n will ever exist
+//
+// AVATARS is derived from this, so the list the sign-up route validates against
+// can never drift from the catalogue.
+
+// ── Enamel (v1.1, not for sale) ─────────────────────────────────────────────
+// The first store series: the cast we already have, remade as enamel pin badges —
+// a gold wall between every colour field, flatter and richer fills, one gloss arc.
+// Chosen to go first because the silhouettes and anchors already exist, so it is the
+// cheapest series to make and the easiest to want: people pick a buddy they already
+// identify with. These live here and nowhere else. They are NOT in BUDDIES, so the
+// app does not bundle them and the parity test does not see them — which is the whole
+// point of the catalogue. They join BUDDIES only if they are ever made ownable.
+const GOLD = '#9a6a1e';
+const pin = (fill, extra = '') => `fill="${fill}" stroke="${GOLD}" stroke-width="1.7" stroke-linejoin="round" ${extra}`;
+// The sheen every enamel pin has: one soft arc, upper left.
+const gloss = (cx = 32, cy = 36, r = 20) =>
+  `<path d="M${cx - r * 0.72} ${cy - r * 0.3} a${r} ${r} 0 0 1 ${r * 0.62} -${r * 0.62}" stroke="#fff" stroke-width="2.8" stroke-linecap="round" fill="none" opacity=".4"/>`;
+const pinEyes = (y = 35, dx = 7) =>
+  `<circle cx="${32 - dx}" cy="${y}" r="3.1" fill="${INK}"/><circle cx="${32 + dx}" cy="${y}" r="3.1" fill="${INK}"/>` +
+  `<circle cx="${33 - dx}" cy="${y - 1.1}" r="1.05" fill="#fff"/><circle cx="${33 + dx}" cy="${y - 1.1}" r="1.05" fill="#fff"/>`;
+
+// Keep each buddy's defining feature — the fox's dark ear tips, the panda's white face —
+// and let the gold do only what a cloisonné wall does: separate the fields.
+const ENAMEL = {
+  enamel_fox: { base: 'fox', name: 'Fox', svg:
+    `<path d="M12 30 L14 8 L29 19 Z" ${pin('#ec7a35')}/><path d="M52 30 L50 8 L35 19 Z" ${pin('#ec7a35')}/>
+     <path d="M14 13 L14 8 L19 12 Z" ${pin('#3a2418')}/><path d="M50 13 L50 8 L45 12 Z" ${pin('#3a2418')}/>
+     <circle cx="32" cy="36" r="20" ${pin('#ec7a35')}/>
+     <path d="M12 37 Q22 31 32 40 Q42 31 52 37 Q48 56 32 56 Q16 56 12 37 Z" ${pin('#fffaf3')}/>
+     ${pinEyes(34)}<ellipse cx="32" cy="42" rx="3" ry="2.2" ${pin(INK, 'stroke-width="1"')}/>
+     <path d="M29 45.6 q3 3 6 0" stroke="${INK}" stroke-width="1.7" fill="none" stroke-linecap="round"/>${gloss()}` },
+  enamel_panda: { base: 'panda', name: 'Panda', svg:
+    `<circle cx="16" cy="19" r="7.8" ${pin('#201b20')}/><circle cx="48" cy="19" r="7.8" ${pin('#201b20')}/>
+     <circle cx="32" cy="36" r="20" ${pin('#ffffff')}/>
+     <ellipse cx="23" cy="34" rx="6.4" ry="7.2" ${pin('#201b20')} transform="rotate(-12 23 34)"/>
+     <ellipse cx="41" cy="34" rx="6.4" ry="7.2" ${pin('#201b20')} transform="rotate(12 41 34)"/>
+     <circle cx="23" cy="34.5" r="2.7" fill="#fff"/><circle cx="41" cy="34.5" r="2.7" fill="#fff"/>
+     <circle cx="23.7" cy="33.7" r="1.15" fill="${INK}"/><circle cx="41.7" cy="33.7" r="1.15" fill="${INK}"/>
+     <ellipse cx="32" cy="43.5" rx="3.3" ry="2.4" ${pin('#201b20')} transform=""/>
+     <path d="M28.6 47 q1.7 2.6 3.4 0 q1.7 2.6 3.4 0" stroke="${INK}" stroke-width="1.6" fill="none" stroke-linecap="round"/>${gloss()}` },
+  enamel_lion: { base: 'lion', name: 'Lion', svg:
+    `<g stroke="${GOLD}" stroke-width="1.6" stroke-linejoin="round">
+       ${Array.from({ length: 11 }, (_, i) => {
+         const a = (i / 11) * Math.PI * 2, x = 32 + Math.cos(a) * 20.5, y = 36 + Math.sin(a) * 20.5;
+         return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="7" fill="#a85f14"/>`;
+       }).join('')}
+     </g>
+     <circle cx="32" cy="36" r="17" ${pin('#efa52f')}/>
+     <ellipse cx="32" cy="43.5" rx="9.6" ry="7" ${pin('#ffe9c4')}/>
+     ${pinEyes(34)}<path d="M28.8 40 h6.4 l-3.2 3.4 Z" ${pin(INK, 'stroke-width="1"')}/>
+     <path d="M32 43.6 v1.8" stroke="${INK}" stroke-width="1.4"/>
+     <path d="M28.6 46.6 q1.7 2.6 3.4 0 q1.7 2.6 3.4 0" stroke="${INK}" stroke-width="1.6" fill="none" stroke-linecap="round"/>${gloss(32, 36, 17)}` },
+};
+
+const SERIES = {
+  originals: {
+    title: 'The originals',
+    blurb: 'The buddies Neerly started with. Always free.',
+    order: 1,
+  },
+  enamel: {
+    title: 'Enamel',
+    blurb: 'The cast you know, remade as enamel pin badges. Still being drawn.',
+    order: 2,
+  },
+};
+
+// Every buddy in BUDDIES is an original, free, and live. Anything that is not in BUDDIES
+// carries its own drawing here, which is how a series reaches the store with no app release.
+const CATALOGUE = {
+  ...Object.fromEntries(Object.entries(BUDDIES).map(([key, b], i) => [key, {
+    name: b.name, series: 'originals', tier: 'free', state: 'live', order: i + 1,
+  }])),
+  ...Object.fromEntries(Object.entries(ENAMEL).map(([key, b], i) => [key, {
+    name: b.name, series: 'enamel', tier: 'paid', state: 'soon', order: 100 + i, svg: b.svg,
+    // The bundled buddy this degrades to if its drawing cannot be had: same animal, free style.
+    // A renderer must never draw nothing, and never somebody else's animal.
+    base: b.base,
+  }])),
+};
+
+// The buddies a sign-up or a profile change may choose: free and live, nothing else.
+const AVATARS = Object.keys(CATALOGUE).filter((k) => {
+  const c = CATALOGUE[k];
+  return c.tier === 'free' && c.state === 'live';
+});
+
+// What to draw when the drawing for `id` cannot be had. Never null: a renderer that is handed
+// a buddy it does not have must fall back to the same animal in its free style, and failing
+// that to the default buddy. This is the rule that keeps a blank buddy from ever appearing.
+export function drawableFor(id) {
+  if (BUDDIES[id]) return id;
+  const base = CATALOGUE[id]?.base;
+  if (base && BUDDIES[base]) return base;
+  return DEFAULT_BUDDY;
+}
+
+// A buddy is pickable only if it is in the catalogue as free and live AND the
+// client can actually draw it. Both halves matter: the first is policy, the
+// second is whether the drawing exists.
+export function canPick(id) {
+  return AVATARS.includes(id) && !!BUDDIES[id];
+}
+
+// The store listing. `svg` is included so the web store can draw a buddy that is
+// not in the app's bundle yet, which is what makes a server-only series possible.
+export function catalogue() {
+  const series = Object.entries(SERIES)
+    .sort((a, b) => a[1].order - b[1].order)
+    .map(([key, s]) => ({ key, title: s.title, blurb: s.blurb }));
+  const buddies = Object.entries(CATALOGUE)
+    .sort((a, b) => a[1].order - b[1].order)
+    .map(([key, c]) => ({
+      key,
+      name: c.name,
+      series: c.series,
+      tier: c.tier,
+      state: c.state,
+      ...(c.limited ? { limited: c.limited } : {}),
+      ...(c.base ? { base: c.base } : {}),
+      svg: (BUDDIES[key] || c).svg || null,
+    }));
+  return { series, buddies };
+}
+
 // The buddy in its outfit (no weather look), as the inside of a 64×64 SVG.
 export function buddyInner(id, outfit = {}) {
   const key = BUDDIES[id] ? id : DEFAULT_BUDDY;
@@ -146,4 +289,4 @@ export function buddyInner(id, outfit = {}) {
   if (a.hornOver && outfit?.head && ACCESSORIES[outfit.head]) s += `<path d="M33 2 L28.5 19 L37.5 19 Z" fill="#ffc94d"/><path d="M30 13 l6 -2 M29.5 16.5 l7 -2 M31 9.5 l4 -1.5" stroke="#e59f1f" stroke-width="1.1"/>`;
   return s;
 }
-export { BUDDIES, DEFAULT_BUDDY };
+export { BUDDIES, DEFAULT_BUDDY, SERIES, CATALOGUE, AVATARS };

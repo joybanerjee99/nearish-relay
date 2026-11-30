@@ -23,20 +23,22 @@ import webpush from 'web-push';
 import { previewSvg, previewText, renderPng } from './neerly-preview.mjs';
 import { sendApns, sendFcm, apnsConfigured, fcmConfigured } from './neerly-native-push.mjs'; // v1.0
 import { DASHBOARD_HTML } from './neerly-dashboard.mjs'; // v1.0: Joy's private usage dashboard
-import { BUDDIES } from './neerly-buddies.mjs';
+import { BUDDIES, AVATARS, catalogue as buddyCatalogue } from './neerly-buddies.mjs';
 
 const SESSION_MS       = 30 * 24 * 60 * 60 * 1000; // 30 days
 const RESET_MS          = 15 * 60 * 1000;            // 15 minutes
 const WATCHING_MS       = 40 * 1000;                 // "watching" = pinged recently (recipients poll every 17s)
-const DURATIONS         = [15, 30, 60];              // minutes, for new shares and extensions
+const DURATIONS         = [15, 30, 60, 120, 240];    // v1.1: one list for every share. Was [15,30,60] for
+                                                     // On my way and [30,60,120,240] for Right now; the union
+                                                     // is a superset of both, so no older client is refused.
 const MAX_SHARE_MS      = 4 * 60 * 60 * 1000;        // free cap: 4h total incl. extensions
 const MAX_RECIPIENTS    = 20;
 const REQUEST_COOLDOWN  = 10 * 60 * 1000;            // one "request an update" per person per share per 10 min
 const MAX_BODY          = 32 * 1024;
 const REQUEST_ANSWER_MS = 24 * 60 * 60 * 1000;       // a share within 24h of a request counts as answering it
 const WEEK_MS           = 7 * 24 * 60 * 60 * 1000;
-// Buddy avatars (the drawings live in neerly.html; the server only checks the id).
-const AVATARS = ['cat','pup','bunny','fox','bear','panda','owl','frog','dragon','unicorn','ghost','robot','suitm','suitf','wolf','lion','tiger'];
+// Buddy avatars. v1.1: the pickable buddies are derived from the catalogue in neerly-buddies.mjs,
+// so the list this validates against can never drift from the catalogue itself.
 const RESERVED_USERNAMES = new Set(['neerly','admin','administrator','support','help','root','me','api','system','official','staff','team','moderator','null','undefined']);
 // Trail: skip fuzzy fixes and GPS jumps so the line and the mileage stay honest.
 const TRAIL_MAX_ACCURACY = 60;    // m — fixes fuzzier than this still move the dot, but don't draw trail or add distance
@@ -69,7 +71,6 @@ const VERIFY_MS          = 24 * 60 * 60 * 1000;  // a confirmation link works fo
 const VERIFY_COOLDOWN    = 2 * 60 * 1000;        // one confirmation email per 2 minutes
 // v0.6 — share modes. 'way' = On my way (live trail). 'now' = Right now (status text, location optional, no trail).
 const MODES = ['way', 'now'];
-const NOW_DURATIONS = [30, 60, 120, 240];        // Right now statuses tend to last longer
 const NOTE_MAX = 60;                             // "Heading to…" / status text
 // v0.6 — weather for the buddy's look. Coordinates are rounded (~1 km) before asking; the result lives
 // on the share row and is wiped with the location when the share ends.
@@ -424,6 +425,16 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
       created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_neerly_reports_at ON neerly_reports(created_at);`);
+  // v1.1 — buddy store. A heart from a signed-in person is a real reservation: one row, their own,
+  // which they can take back. A heart from a visitor who is not signed in is only a number, counted
+  // through count('heart:<buddy>') like every other usage figure, because there is nobody to tie it to.
+  db.exec(`CREATE TABLE IF NOT EXISTS neerly_buddy_hearts (
+      buddy TEXT NOT NULL,
+      email TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (buddy, email)
+    );
+    CREATE INDEX IF NOT EXISTS idx_neerly_hearts_buddy ON neerly_buddy_hearts(buddy);`);
   console.log('[neerly] tables ready');
 
   // ── v0.7b Push keys ─────────────────────────────────────────────────────────
@@ -496,6 +507,11 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
 
   // ── Auth ──────────────────────────────────────────────────────────────────
   const q = {
+    // v1.1 buddy store hearts
+    heartAdd:    db.prepare('INSERT OR IGNORE INTO neerly_buddy_hearts (buddy, email, created_at) VALUES (?, ?, ?)'),
+    heartDrop:   db.prepare('DELETE FROM neerly_buddy_hearts WHERE buddy = ? AND email = ?'),
+    heartMine:   db.prepare('SELECT buddy FROM neerly_buddy_hearts WHERE email = ?'),
+    heartTotals: db.prepare('SELECT buddy, COUNT(*) AS n FROM neerly_buddy_hearts GROUP BY buddy'),
     userByEmail:   db.prepare('SELECT * FROM neerly_users WHERE email = ?'),
     insertUser:    db.prepare('INSERT INTO neerly_users (email, name, pw_hash, pw_salt, created_at, last_seen, username, avatar, referred_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'),
     setLook:       db.prepare('UPDATE neerly_users SET outfit = ?, trail_style = ?, app_icon = ? WHERE email = ?'),
@@ -1324,8 +1340,10 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
     };
   }
   function meetupRef(id) { const mt = mq.byId.get(id); return mt ? { token: mt.token, name: mt.name, placeName: mt.place_name || '' } : null; }
-  function durationsFor(mode) { return mode === 'now' ? NOW_DURATIONS : DURATIONS; }
-  function durationError(mode) { return mode === 'now' ? 'Pick 30 min, 1 hour, 2 hours or 4 hours' : 'Pick 15 min, 30 min or 1 hour'; }
+  // v1.1: the two lists collapsed into one, so this no longer branches on the mode. Kept as
+  // functions because the call sites read better, and because the mode may yet matter again.
+  function durationsFor() { return DURATIONS; }
+  function durationError() { return 'Pick 15 min, 30 min, 1 hour, 2 hours or 4 hours'; }
   function cleanNote(v) { return String(v ?? '').replace(/[\u0000-\u001f<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, NOTE_MAX);
   }
 
@@ -1501,9 +1519,15 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
     activeSince: db.prepare('SELECT COUNT(*) n FROM neerly_users WHERE last_seen >= ?'),
     users: db.prepare('SELECT COUNT(*) n FROM neerly_users'),
     accounts: db.prepare('SELECT name, username, email, created_at, last_seen, email_verified_at FROM neerly_users ORDER BY created_at DESC, id DESC'),
-    growth: db.prepare('SELECT u.email, u.created_at, u.last_seen, u.referred_by, COALESCE(s.shares_sent, 0) shares, COALESCE(s.times_watched, 0) watched FROM neerly_users u LEFT JOIN neerly_stats s ON s.email = u.email') };
+    growth: db.prepare('SELECT u.email, u.created_at, u.last_seen, u.referred_by, COALESCE(s.shares_sent, 0) shares, COALESCE(s.times_watched, 0) watched FROM neerly_users u LEFT JOIN neerly_stats s ON s.email = u.email'),
+    total: db.prepare('SELECT SUM(n) n FROM neerly_counters WHERE key = ?') };
   const today = () => new Date(now()).toISOString().slice(0, 10);
   function count(key) { try { cq.inc.run(today(), String(key).slice(0, 60)); } catch {} }
+  // v1.1: every day's rows for one counter, added up — the buddy store shows lifetime hearts.
+  function countTotal(key) {
+    try { return cq.total.get(String(key).slice(0, 60))?.n || 0; } catch { return 0; }
+  }
+  const heartLimits = new Map();
   // v1.0: where a request comes from (the page says): the website, the Home Screen web app, or the iPhone / Android app.
   const CLIENTS = ['web', 'pwa', 'ios', 'android'];
   const clientOf = (v) => (CLIENTS.includes(String(v)) ? String(v) : 'web');
@@ -1549,7 +1573,7 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
   }
   // Events the page reports itself (only these names; numbers only).
   const PAGE_EVENTS = new Set(['postcard:made', 'postcard:shared', 'quickstart:used', 'repeat:used', 'share:sheet', 'share:copy', 'invite:sheet', 'invite:copy', 'how:view', 'how:getstarted', 'promo:tap', 'appstore:tap']);
-  const VISIT_PAGES = new Set(['how', 'privacy', 'terms', 'support', 'delete-account', 'press']); // the info pages on neerly.net (neerly-assets/visit.js)
+  const VISIT_PAGES = new Set(['how', 'privacy', 'terms', 'support', 'delete-account', 'press', 'store']); // the info pages on neerly.net (neerly-assets/visit.js)
   const eventLimits = new Map(); // ip -> { n, at }
   // v1.0: marketing content that can change without an app update (a promo line on the share screen, etc.).
   const contentGet = () => { try { return JSON.parse(metaGet('content') || '{}'); } catch { return {}; } };
@@ -1600,6 +1624,49 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
       if (k === 'visit' && VISIT_PAGES.has(page)) { count('pageview:' + page); if (entry === true) count('visit'); }
       if (typeof c === 'string' && /^[a-z0-9_-]{1,32}$/i.test(c)) count('landing:' + c.toLowerCase()); // a campaign link (?c=…)
       return json(res, 200, { ok: true }), true;
+    }
+    // ── v1.1 — the buddy store ────────────────────────────────────────────────
+    // Public, cached. The catalogue carries each buddy's drawing, so the store page can
+    // show a series that is not in the app's bundle yet. Nothing here is purchasable:
+    // a 'paid' tier only means it will cost money one day, and 'soon' means it cannot
+    // be picked. Hearts are the demand signal that decides whether paying for payment
+    // infrastructure is worth it at all.
+    if (p === '/neerly/buddies' && M === 'GET') {
+      const cat = buddyCatalogue();
+      const totals = Object.fromEntries(q.heartTotals.all().map(r => [r.buddy, r.n]));
+      const me = authUser(req);
+      const mine = me ? q.heartMine.all(me.email).map(r => r.buddy) : [];
+      // Anonymous hearts are kept as plain counters, so they are added in here.
+      for (const b of cat.buddies) b.hearts = (totals[b.key] || 0) + countTotal('heart:' + b.key);
+      if (!me) res.setHeader('Cache-Control', 'public, max-age=60');
+      return json(res, 200, { ...cat, mine, signedIn: !!me }), true;
+    }
+    // A heart. Signed in, it is a reservation and can be taken back. Signed out, it is a number.
+    if (p.startsWith('/neerly/buddies/') && p.endsWith('/heart') && M === 'POST') {
+      const key = p.slice('/neerly/buddies/'.length, -'/heart'.length);
+      const cat = buddyCatalogue();
+      const entry = cat.buddies.find(b => b.key === key);
+      if (!entry) throw new HttpError(404, 'No such buddy');
+      const me = authUser(req);
+      if (me) {
+        const { on } = await readBody(req);
+        if (on === false) q.heartDrop.run(key, me.email);
+        else q.heartAdd.run(key, me.email, now());
+        const mine = q.heartMine.all(me.email).map(r => r.buddy);
+        const totals = Object.fromEntries(q.heartTotals.all().map(r => [r.buddy, r.n]));
+        return json(res, 200, { ok: true, hearts: (totals[key] || 0) + countTotal('heart:' + key), mine }), true;
+      }
+      // Not signed in: rate-limited by IP, one-way, numbers only. The page keeps its own
+      // record so it does not ask twice, but nothing here can identify anybody.
+      const ip = String(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim();
+      const lim = heartLimits.get(ip) || { n: 0, at: now() };
+      if (now() - lim.at > 60000) { lim.n = 0; lim.at = now(); }
+      lim.n++; heartLimits.set(ip, lim);
+      if (heartLimits.size > 5000) heartLimits.clear();
+      if (lim.n > 20) return json(res, 429, { error: 'Slow down' }), true;
+      count('heart:' + key);
+      const totals = Object.fromEntries(q.heartTotals.all().map(r => [r.buddy, r.n]));
+      return json(res, 200, { ok: true, hearts: (totals[key] || 0) + countTotal('heart:' + key), mine: [] }), true;
     }
     // v1.0: marketing content (public; the page shows it). Edited from the dashboard.
     if (p === '/neerly/content' && M === 'GET') {
@@ -2250,7 +2317,7 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
       const mode = String(body.mode || 'way');
       if (!MODES.includes(mode)) throw new HttpError(400, 'Unknown share mode');
       const minutes = Number(body.minutes);
-      if (!durationsFor(mode).includes(minutes)) throw new HttpError(400, durationError(mode));
+      if (!durationsFor().includes(minutes)) throw new HttpError(400, durationError());
       const note = cleanNote(body.note) || null;
       const showLoc = mode === 'way' ? 1 : body.showLocation === false ? 0 : 1;
       if (mode === 'now' && !showLoc && !note) throw new HttpError(400, 'Add what you’re up to, or show where you are');
@@ -2401,14 +2468,17 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
       // v0.6: mode defaults to 'way' so older pages keep working.
       const mode = rawMode == null ? 'way' : String(rawMode);
       if (!MODES.includes(mode)) throw new HttpError(400, 'Unknown share mode');
-      // v0.8: On my way can carry a destination (a pin + the name the sender typed) and the late check.
-      const dest = rawMode !== 'now' && rawDest ? parseDest({ dest: rawDest }) : null;
-      if (rawDest && rawMode !== 'now' && !dest) throw new HttpError(400, 'That destination pin doesn’t look right');
+      // v1.1: a destination is accepted whatever the mode. Naming a place is something people do
+      // whether they are already there or on their way, and the old guard — which refused a
+      // destination outright in 'now' — is what made the same word mean two different things
+      // depending on a tab the sender was not thinking about.
+      const dest = rawDest ? parseDest({ dest: rawDest }) : null;
+      if (rawDest && !dest) throw new HttpError(400, 'That destination pin doesn’t look right');
       const late = dest && rawLate ? parseLate({ late: rawLate }) : null;
       if (rawLate && dest && !late) throw new HttpError(400, 'Pick when you expect to arrive and how long to wait');
       const note = cleanNote(rawNote) || dest?.name || null;
       const showLoc = mode === 'way' ? true : showLocation !== false; // On my way always shows the map
-      if (!durationsFor(mode).includes(Number(minutes))) throw new HttpError(400, durationError(mode));
+      if (!durationsFor().includes(Number(minutes))) throw new HttpError(400, durationError());
       if (showLoc && !validCoord(lat, lng)) throw new HttpError(400, 'We couldn’t get your location');
       if (mode === 'now' && !showLoc && !note) throw new HttpError(400, 'Add what you’re up to, or show where you are');
       const rs = collectRecipients(u, recipients);
@@ -2470,7 +2540,7 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
     }
 
     // ---- v0.9: meetups, invite previews, usage counts ----
-    if (p.startsWith('/neerly/meetups') || p.startsWith('/neerly/m/') || p.startsWith('/neerly/admin') || p === '/neerly/event' || p === '/neerly/content') {
+    if (p.startsWith('/neerly/meetups') || p.startsWith('/neerly/m/') || p.startsWith('/neerly/admin') || p === '/neerly/event' || p === '/neerly/content' || p.startsWith('/neerly/buddies')) {
       if (await meetupRoute(req, res, url, p, M)) return;
     }
 
@@ -2580,7 +2650,9 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
         const u = requireUser(req);
         const share = loadOwnedShare(token, u);
         if (!isActive(share)) return json(res, 410, { error: 'This share has ended', share: senderView(share) });
-        if (share.mode !== 'way') throw new HttpError(400, 'Destinations are for On my way shares');
+        // v1.1: removed with the share-screen merge. A destination used to be refused here unless the
+        // share was 'way', which meant the same share could be given a place at creation but not a
+        // minute later. Creation accepts one in either mode now, so this has to as well.
         const body = await readBody(req);
         if (body.clear) {
           q.setDest.run(null, null, share.note, share.id);
@@ -2664,7 +2736,7 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
         const share = loadOwnedShare(token, u);
         if (!isActive(share)) return json(res, 410, { error: 'This share has ended', share: senderView(share) });
         const { minutes } = await readBody(req);
-        if (![...DURATIONS, ...NOW_DURATIONS].includes(Number(minutes))) throw new HttpError(400, 'Extend by 15 min, 30 min or 1 hour');
+        if (!DURATIONS.includes(Number(minutes))) throw new HttpError(400, durationError());
         const cap = share.started_at + MAX_SHARE_MS;
         const next = Math.min(share.expires_at + Number(minutes) * 60000, cap);
         if (next <= share.expires_at) throw new HttpError(400, 'Shares can run up to 4 hours in total');
