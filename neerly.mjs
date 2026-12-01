@@ -336,6 +336,10 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
   addCol('neerly_shares', 'battery', 'REAL');
   addCol('neerly_shares', 'near_pushed', 'INTEGER NOT NULL DEFAULT 0');
   addCol('neerly_shares', 'arrived_at', 'INTEGER');
+  // v1.1: how the arrival was established -- 'geo' (we watched them reach the pin) or 'self' (they
+  // said so). Both end the share and both tell the watchers, but only one of them is something we
+  // observed, and a watcher is owed the difference. Older rows have NULL and read as 'geo'.
+  addCol('neerly_shares', 'arrived_by', 'TEXT');
   // v1.0.2: when the sender was first seen clearly away from their destination. Arrival only counts
   // once this is set, so a share that starts at its own destination ("I'm at home", with home as the
   // pin) runs the time the sender picked instead of ending on its very first location fix.
@@ -567,7 +571,7 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
     setSpeed:      db.prepare('UPDATE neerly_shares SET speed_mps = ?, speed_at = ? WHERE id = ?'),
     setBattery:    db.prepare('UPDATE neerly_shares SET battery = ? WHERE id = ?'),
     setNearPushed: db.prepare('UPDATE neerly_shares SET near_pushed = 1 WHERE id = ?'),
-    setArrived:    db.prepare('UPDATE neerly_shares SET arrived_at = ? WHERE id = ?'),
+    setArrived:    db.prepare('UPDATE neerly_shares SET arrived_at = ?, arrived_by = ? WHERE id = ?'),
     setAway:       db.prepare('UPDATE neerly_shares SET away_at = ? WHERE id = ?'),  // v1.0.2: arms arrival
     setLate:       db.prepare('UPDATE neerly_shares SET late_on = ?, late_due = ?, late_grace = ?, late_warned_at = NULL, late_nudged_at = NULL WHERE id = ?'),
     extendLate:    db.prepare('UPDATE neerly_shares SET late_due = ?, late_warned_at = NULL, late_nudged_at = NULL WHERE id = ?'),
@@ -1129,7 +1133,7 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
         share = q.shareByToken.get(share.token);
       }
     } else if (d <= arriveRadius(share.accuracy)) {
-      q.setArrived.run(t, share.id);
+      q.setArrived.run(t, 'geo', share.id);
       finalizeShare(share, t);
       if (share.meetup_id) meetupArrived(share, t); // v0.9
       const where = share.note ? ` at ${share.note}` : '';
@@ -1328,7 +1332,8 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
       note: share.note || '',
       showLocation: !!share.show_loc,
       weather: weatherOf(share),
-      dest: destOf(share), eta: live ? etaOf(share) : null, arrivedAt: share.arrived_at || null, late: live ? lateOf(share) : null, // v0.8
+      dest: destOf(share), eta: live ? etaOf(share) : null, arrivedAt: share.arrived_at || null,
+      arrivedBy: share.arrived_at ? (share.arrived_by || 'geo') : null, late: live ? lateOf(share) : null, // v0.8, v1.1
       location: share.lat != null ? { lat: share.lat, lng: share.lng, accuracy: share.accuracy, at: share.loc_at } : null,
       recipients: q.recipients.all(share.id).map(r => ({
         id: r.id, // v1.0: lets the sender block this watcher
@@ -2680,7 +2685,7 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
             senderTrail: lookFor(sender).trail,
             canShareBack: now() - Math.min(share.ended_at || share.expires_at, now()) <= SHARE_BACK_WINDOW,
             reactions: REACTIONS, // v0.7b
-            dest: active ? destOf(share) : null, eta: active ? etaOf(share) : null, arrivedAt: share.arrived_at || null, // v0.8
+            dest: active ? destOf(share) : null, eta: active ? etaOf(share) : null, arrivedAt: share.arrived_at || null, arrivedBy: share.arrived_at ? (share.arrived_by || 'geo') : null, // v0.8, v1.1
             active,
             startedAt: share.started_at,
             expiresAt: share.expires_at,
@@ -2831,6 +2836,30 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
         return json(res, 200, { share: senderView(q.shareByToken.get(token), 0), capped: next === cap });
       }
 
+      // v1.1 - "I've arrived". People were ending a share by hand because they had got there, and
+      // the watchers saw it go quiet with no idea which it was. Arrival already existed and already
+      // told them -- but only for a share with a pin, because only then is there something to
+      // arrive at. This is the same ending, said by the sender instead of observed.
+      //
+      // Deliberately NOT merged into /stop. To a watcher the two mean different things: arriving is
+      // reassurance, stopping is withdrawal. Somebody ending a share quietly -- which is a thing
+      // Neerly must stay safe for -- should never be made to send a celebration they did not mean.
+      if (action === 'arrived' && M === 'POST') {
+        const u = requireUser(req);
+        const share = loadOwnedShare(token, u);
+        if (!isActive(share)) return json(res, 410, { error: 'This share has already ended' });
+        const t2 = now();
+        q.setArrived.run(t2, 'self', share.id);
+        finalizeShare(share, t2);
+        if (share.meetup_id) meetupArrived(share, t2);
+        const where = share.note ? ` at ${share.note}` : '';
+        // "says they've arrived", never a bare "arrived": this one is a claim, and a watcher who
+        // is told it flatly has been told we checked when we did not.
+        pushRecipients(share, { title: `🎉 ${share.sender_name} says they’ve arrived${where}`, body: 'Their share has ended.', tag: `arrived-${share.token}` });
+        count('arrived:self');
+        console.log(`[neerly:arrive] ${u.email} said they arrived ${token}`);
+        return json(res, 200, { share: senderView(q.shareByToken.get(token)) });
+      }
       if (action === 'stop' && M === 'POST') {
         const u = requireUser(req);
         const share = loadOwnedShare(token, u);
