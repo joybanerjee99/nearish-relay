@@ -597,6 +597,7 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
     statsEnd:      db.prepare('UPDATE neerly_stats SET minutes_shared = minutes_shared + ?, distance_m = distance_m + ? WHERE email = ?'),
     statsShare:    db.prepare('UPDATE neerly_stats SET shares_sent = shares_sent + 1, streak_weeks = ?, best_streak = MAX(best_streak, ?), last_week = ? WHERE email = ?'),
     statsWatched:  db.prepare('UPDATE neerly_stats SET times_watched = times_watched + 1 WHERE email = ?'),
+    statsWatchedN: db.prepare('SELECT times_watched n FROM neerly_stats WHERE email = ?'),
     statsAnswered: db.prepare('UPDATE neerly_stats SET requests_answered = requests_answered + ? WHERE email = ?'),
     peopleCount:   db.prepare('SELECT COUNT(DISTINCT r.email) n FROM neerly_share_recipients r JOIN neerly_shares s ON s.id = r.share_id WHERE s.sender_email = ?'),
     answerRequests:db.prepare(`UPDATE neerly_update_requests SET answered_at = ? WHERE answered_at IS NULL AND created_at > ?
@@ -776,7 +777,12 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
     for (const slot of OUTFIT_SLOTS) if (o[slot] && un[slot].includes(o[slot])) outfit[slot] = o[slot];
     return { outfit, trail: un.trail.includes(u.trail_style) ? u.trail_style : DEFAULT_TRAIL };
   }
-  function countShareStart(email, t, tzOffsetMin) {
+  // The funnel's 'opened' step. The watcher's own client is not the sender's, so this step is
+  // deliberately counted without one: it says a link was opened, not what opened it.
+  function firstOpen(email) {
+    try { if ((q.statsWatchedN.get(email)?.n || 0) === 0) funnel('opened'); } catch {}
+  }
+  function countShareStart(email, t, tzOffsetMin, shareClient) {
     q.ensureStats.run(email);
     // Night Owl / Early Bird use the sender's own clock (the browser sends its UTC offset in minutes).
     if (Number.isFinite(tzOffsetMin) && Math.abs(tzOffsetMin) <= 14 * 60) {
@@ -785,6 +791,10 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
       else if (hour >= 5 && hour < 7) q.statsEarly.run(email);
     }
     const s = q.stats.get(email);
+    // The funnel's two share steps, taken from the database rather than the page: a first share,
+    // and a second one. "Came back and did it again" is the step that says whether Neerly stuck.
+    if (s.shares_sent === 0) funnel('share', shareClient);
+    else if (s.shares_sent === 1) funnel('again', shareClient);
     const w = weekIndex(t);
     let streak = s.streak_weeks;
     if (s.last_week === w) { /* already counted this week */ }
@@ -1528,6 +1538,45 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
     try { return cq.total.get(String(key).slice(0, 60))?.n || 0; } catch { return 0; }
   }
   const heartLimits = new Map();
+
+  // --- v1.1 funnel (spec 29.3) -------------------------------------------------------------
+  // The ordered steps somebody has to get through before Neerly has actually worked for them.
+  // Still numbers per day and nothing else: no row is ever written per person, so this cannot
+  // become a record of anybody's behaviour. What makes the numbers a FUNNEL rather than a pile
+  // of taps is that each step is counted at most once per person -- the page remembers which
+  // steps this device has already reported, and the three steps the page cannot honestly know
+  // are counted here from the database instead.
+  //
+  //   land    the first time this device ever opened Neerly          (page)
+  //   buddy   a buddy chosen                                         (page)
+  //   signup  an account created                                     (server, existing counter)
+  //   geo     location granted and a first position actually in hand  (page)
+  //   share   a first share started                                   (server)
+  //   sent    that link actually passed to somebody                   (page)
+  //   opened  somebody opened it -- the first step with any value     (server)
+  //   again   a second share: they came back                          (server)
+  //
+  // Each step also gets a '@client' twin, so an iPhone drop-off can be told from a Safari one.
+  const FUNNEL_STEPS = ['land', 'buddy', 'signup', 'geo', 'share', 'sent', 'opened', 'again'];
+  const FUNNEL_PAGE  = new Set(['land', 'buddy', 'geo', 'sent']);   // the page may report these
+  // 'signup' keeps its original counter name, from before there was a funnel.
+  const funnelKey = (step) => (step === 'signup' ? 'signup' : 'funnel:' + step);
+  function funnel(step, client) {
+    if (!FUNNEL_STEPS.includes(step)) return;
+    const k = funnelKey(step);
+    count(k);
+    // 'opened' is counted without a client on purpose: the watcher's phone is not the sender's,
+    // so a platform here would be a made-up number. No client, no '@' twin.
+    if (client != null) count(k + '@' + clientOf(client));
+  }
+  // The app's page is frozen at the build that shipped it, so a step added to the website today
+  // is not reported by the app until the next store release. Without this a store-version lag
+  // reads exactly like an app-only drop-off. The page sends the build it is running; we keep the
+  // count per build so the reader can say "that step did not exist in this app yet".
+  function countBuild(client, build) {
+    const b = String(build || '').slice(0, 12);
+    if (/^[0-9a-z.\-]{1,12}$/.test(b)) count(`build:${clientOf(client)}:${b}`);
+  }
   // v1.0: where a request comes from (the page says): the website, the Home Screen web app, or the iPhone / Android app.
   const CLIENTS = ['web', 'pwa', 'ios', 'android'];
   const clientOf = (v) => (CLIENTS.includes(String(v)) ? String(v) : 'web');
@@ -1618,9 +1667,12 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
       lim.n++; eventLimits.set(ip, lim);
       if (eventLimits.size > 5000) eventLimits.clear();
       if (lim.n > 60) return json(res, 429, { error: 'Slow down' }), true;
-      const { k, c, client, page, entry } = await readBody(req);
+      const { k, c, client, page, entry, step, build } = await readBody(req);
       const cl = clientOf(client);
       if (PAGE_EVENTS.has(k)) count(k), count(`${k}@${cl}`);
+      // v1.1 - a funnel step. Only the four the page can honestly know; the rest are counted from
+      // the database, where they cannot be lost, replayed or made up by anybody holding the URL.
+      if (k === 'funnel' && FUNNEL_PAGE.has(step)) { funnel(step, cl); countBuild(cl, build); }
       if (k === 'visit' && VISIT_PAGES.has(page)) { count('pageview:' + page); if (entry === true) count('visit'); }
       if (typeof c === 'string' && /^[a-z0-9_-]{1,32}$/i.test(c)) count('landing:' + c.toLowerCase()); // a campaign link (?c=…)
       return json(res, 200, { ok: true }), true;
@@ -1719,6 +1771,41 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
       }));
       return json(res, 200, { reports }), true;
     }
+    // v1.1 - the funnel, read back in order with the drop between each step. One request, so the
+    // dashboard does not have to know which counter belongs to which step.
+    if (p === '/neerly/admin/funnel' && M === 'GET') {
+      const key = process.env.NEERLY_ADMIN_KEY;
+      if (!key || url.searchParams.get('key') !== key) throw new HttpError(404, 'Not found');
+      res.setHeader('Cache-Control', 'no-store');
+      const days = Math.min(365, Math.max(1, Number(url.searchParams.get('days')) || 30));
+      const rows = cq.since.all(new Date(now() - days * 86400000).toISOString().slice(0, 10));
+      const tot = {};
+      for (const r of rows) tot[r.key] = (tot[r.key] || 0) + r.n;
+      const first = tot[funnelKey(FUNNEL_STEPS[0])] || 0;
+      let prev = null;
+      const steps = FUNNEL_STEPS.map((step) => {
+        const n = tot[funnelKey(step)] || 0;
+        const byClient = Object.fromEntries(CLIENTS.map(c => [c, tot[funnelKey(step) + '@' + c] || 0]));
+        const row = {
+          step, n, byClient,
+          // Of everyone who reached the step before, the share who reached this one. This is the
+          // number worth acting on: 'land -> buddy 20%' says where the work is.
+          fromPrev: prev === null ? null : (prev ? Math.round((n / prev) * 1000) / 10 : null),
+          ofFirst: first ? Math.round((n / first) * 1000) / 10 : null,
+          lost: prev === null ? null : Math.max(0, prev - n),
+          source: FUNNEL_PAGE.has(step) ? 'page' : 'server',
+        };
+        prev = n;
+        return row;
+      });
+      // Which app builds are reporting at all, so a store-version lag is not read as a drop-off.
+      const builds = {};
+      for (const k of Object.keys(tot)) {
+        const m = k.match(/^build:([a-z]+):(.+)$/);
+        if (m) (builds[m[1]] ||= {})[m[2]] = tot[k];
+      }
+      return json(res, 200, { days, steps, builds }), true;
+    }
     if (p === '/neerly/admin/counts' && M === 'GET') {
       const key = process.env.NEERLY_ADMIN_KEY;
       if (!key || url.searchParams.get('key') !== key) throw new HttpError(404, 'Not found');
@@ -1814,7 +1901,7 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
       if (!meetupLive(m)) throw new HttpError(410, 'This meetup has ended');
       const t = now();
       if (t < meetupOpenAt(m)) throw new HttpError(400, 'You can start sharing from an hour before the meetup');
-      const { lat, lng, accuracy, tzOffset } = await readBody(req);
+      const { lat, lng, accuracy, tzOffset, client: shareClient } = await readBody(req);
       if (!validCoord(lat, lng)) throw new HttpError(400, 'We couldn’t get your location');
       const cur = memberShare(me);
       if (cur && isActive(cur)) return json(res, 200, { share: senderView(cur), meetup: meetupView(m, u) }), true;
@@ -1835,7 +1922,7 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
         }
         mq.setMeetup.run(m.id, info.lastInsertRowid);
         mq.setShare.run(info.lastInsertRowid, me.id);
-        countShareStart(u.email, t, Number(tzOffset));
+        countShareStart(u.email, t, Number(tzOffset), shareClient);
         return q.shareByToken.get(stoken);
       })();
       checkBadges(u.email);
@@ -2072,7 +2159,7 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
       for (const share of bySender.values()) {
         if (look) {
           if (!share.r_opened) {
-            q.ensureStats.run(share.sender_email); q.statsWatched.run(share.sender_email); checkBadges(share.sender_email);
+            q.ensureStats.run(share.sender_email); firstOpen(share.sender_email); q.statsWatched.run(share.sender_email); checkBadges(share.sender_email);
             pushWatching(share, recipLabel({ email: share.r_email, nickname: share.r_nick, handle: share.r_handle, hidden: share.r_hidden }));
           }
           q.pingRecipient.run(t, t, share.rid);
@@ -2464,7 +2551,7 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
     // ---- Create share ----
     if (p === '/neerly/shares' && M === 'POST') {
       const u = requireUser(req);
-      const { minutes, recipients, lat, lng, accuracy, shareBack, tzOffset, mode: rawMode, note: rawNote, showLocation, dest: rawDest, late: rawLate } = await readBody(req);
+      const { minutes, recipients, lat, lng, accuracy, shareBack, tzOffset, mode: rawMode, note: rawNote, showLocation, dest: rawDest, late: rawLate, client: shareClient } = await readBody(req);
       // v0.6: mode defaults to 'way' so older pages keep working.
       const mode = rawMode == null ? 'way' : String(rawMode);
       if (!MODES.includes(mode)) throw new HttpError(400, 'Unknown share mode');
@@ -2516,7 +2603,7 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
           armArrival(info.lastInsertRowid, { lat: Number(lat), lng: Number(lng) }, dest, t, accuracy); // v1.0.2
         }
         if (late) q.setLate.run(1, t + late.byMin * 60000, late.graceMin, info.lastInsertRowid);
-        countShareStart(u.email, t, Number(tzOffset));
+        countShareStart(u.email, t, Number(tzOffset), shareClient);
         for (const r of rs) {
           q.insertRecipient.run(info.lastInsertRowid, r.email, r.nickname, randToken(12), r.hidden, r.handle);
           if (!r.hidden) q.upsertContact.run(u.email, r.email, r.nickname, t, r.known ? 1 : 0); // remember for next time
@@ -2562,7 +2649,7 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
           recipient = q.recipientByView.get(share.id, r);
           if (recipient && active) {
             if (!recipient.opened_at) {
-              q.ensureStats.run(share.sender_email); q.statsWatched.run(share.sender_email); checkBadges(share.sender_email);
+              q.ensureStats.run(share.sender_email); firstOpen(share.sender_email); q.statsWatched.run(share.sender_email); checkBadges(share.sender_email);
               pushWatching(share, recipLabel(recipient)); // v0.7b: "👀 Mom is watching", even with the phone locked
             }
             q.pingRecipient.run(now(), now(), recipient.id);
@@ -2576,7 +2663,7 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
             if (!seen.size) pushWatching(share, 'Someone'); // the first link viewer only, so a group chat doesn't buzz 20 times
             seen.add(viewer);
             q.incLinkViews.run(share.id);
-            q.ensureStats.run(share.sender_email); q.statsWatched.run(share.sender_email); checkBadges(share.sender_email);
+            q.ensureStats.run(share.sender_email); firstOpen(share.sender_email); q.statsWatched.run(share.sender_email); checkBadges(share.sender_email);
           }
         }
         const sender = q.userByEmail.get(share.sender_email);

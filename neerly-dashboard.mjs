@@ -43,6 +43,13 @@ form.promo button{justify-self:start;padding:8px 16px;border-radius:999px;border
 .acct-scroll{overflow:auto;max-height:440px}.acct-scroll td,.acct-scroll th{white-space:nowrap}
 .acct-scroll th{position:sticky;top:0;background:var(--surface-1)}
 #retention th:not(:first-child){text-align:right}
+#funnel th:not(:first-child),#funnel td:not(:first-child){text-align:right}
+#funnel .track{height:14px;border-radius:4px;background:var(--grid);overflow:hidden}
+#funnel .fill{height:100%;background:var(--series-1);border-radius:4px}
+#funnel td.step{text-align:left;white-space:nowrap}
+#funnel .src{font-size:10.5px;letter-spacing:.04em;text-transform:uppercase;color:var(--text-muted);margin-left:7px}
+#funnel .drop{color:var(--accent);font-weight:600}
+#funnel-note{font-size:12px;color:var(--text-muted);margin-top:8px;line-height:1.5}
 </style></head>
 <body><div class="viz-root"><div class="wrap">
 <div class="top"><div><h1>Neerly dashboard</h1><div class="muted" id="asof">Loading…</div></div>
@@ -52,6 +59,7 @@ form.promo button{justify-self:start;padding:8px 16px;border-radius:999px;border
 <h2>Accounts</h2><div class="card"><div class="acct-top"><input type="search" id="acct-q" placeholder="Search name, @username or email" aria-label="Search accounts"><span class="muted" id="acct-n"></span></div><div class="acct-scroll" id="accounts"></div></div>
 <h2>Reports</h2><div class="card"><div class="sub">Sent from Profile → Privacy &amp; safety, or from “Block and report”. Each one is emailed as it arrives; this is the copy that can’t get lost. Newest first, last 200.</div><div class="acct-scroll" id="reports"></div></div>
 <h2>Do people come back?</h2><div class="card"><div class="sub">Still using Neerly at least that many days after signing up. Accounts too new to tell aren’t counted. App Review’s demo accounts are left out; your own test accounts aren’t.</div><div class="acct-scroll" id="retention"></div></div>
+<h2>Getting started</h2><div class="card"><div class="sub">Every step somebody has to get through before Neerly has worked for them, and the share of the step before that got there. Each step counts a person once. “Page” steps are reported by the app or website; “server” steps are counted here, from the database.</div><div id="funnel"></div><div id="funnel-note"></div></div>
 <h2>The share loop</h2><div class="grid2" id="loop"></div>
 <h2>Website</h2><div class="grid2" id="website"></div>
 <h2>Every day</h2><div class="grid2" id="lines"></div>
@@ -187,6 +195,45 @@ async function loadReports() {
 }
 const backCell = (b) => b.of ? fmt(b.n) + ' of ' + fmt(b.of) + ' (' + Math.round(b.n / b.of * 100) + '%)' : '—';
 const weekOf = (w) => new Date(w + 'T12:00:00Z').toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+// v1.1 - the funnel (spec 29.3). The one number worth acting on is the drop between two steps,
+// so that is the column the eye lands on.
+const FUNNEL_LABELS = {
+  land: 'Opened Neerly', buddy: 'Picked a buddy', signup: 'Made an account',
+  geo: 'Gave location', share: 'Started a share', sent: 'Passed the link on',
+  opened: 'Someone opened it', again: 'Shared a second time',
+};
+async function loadFunnel() {
+  const r = await fetch('/neerly/admin/funnel?key=' + encodeURIComponent(KEY) + '&days=' + DAYS);
+  if (!r.ok) return;
+  const { steps, builds } = await r.json();
+  const first = steps[0]?.n || 0;
+  let mixed = false;
+  if (!first) { $('#funnel').innerHTML = '<div class="empty">Nobody has opened Neerly in this window yet.</div>'; $('#funnel-note').textContent = ''; return; }
+  $('#funnel').innerHTML = '<table><tr><th>Step</th><th>People</th><th>Of the step before</th><th>Lost there</th></tr>' +
+    steps.map((s) => {
+      const w = Math.max(0, Math.min(100, first ? s.n / first * 100 : 0));
+      // Worth looking at: fewer than 3 in 5 got through, and somebody actually fell out.
+      const bad = s.fromPrev !== null && s.fromPrev < 60 && s.lost > 0;
+      // Over 100% is not a bug and is not clamped away. A page step is counted once per browser
+      // (localStorage); a server step is counted once per account (the database). They are two
+      // different ways of saying "once per person", so a step can legitimately outrun the one
+      // above it — somebody who cleared their site data reports no 'geo' but still starts a
+      // share. Shown and marked, because silently clamping it would hide the mismatch.
+      const over = s.fromPrev !== null && s.fromPrev > 100;
+      if (over) mixed = true;
+      return '<tr><td class="step">' + esc(FUNNEL_LABELS[s.step] || s.step) + '<span class="src">' + esc(s.source) + '</span></td>' +
+        '<td class="n">' + fmt(s.n) + '<div class="track"><div class="fill" style="width:' + w.toFixed(1) + '%"></div></div></td>' +
+        '<td class="n' + (bad ? ' drop' : '') + '">' + (s.fromPrev === null ? '—' : s.fromPrev + '%' + (over ? ' *' : '')) + '</td>' +
+        '<td class="n">' + (s.lost === null ? '—' : fmt(s.lost)) + '</td></tr>';
+    }).join('') + '</table>';
+  // Two honest caveats, written down where the numbers are read rather than left to memory.
+  const note = ['Clearing site data or switching phone re-reports the first step, so it runs a little high and every rate below it a little low. The shape is what to read, not the headcount.'];
+  const seen = Object.entries(builds || {}).filter(([, v]) => Object.keys(v).length)
+    .map(([c, v]) => c + ' ' + Object.keys(v).sort().join(', '));
+  if (mixed) note.push('* Over 100%: a page step counts once per browser, a server step once per account. A reader who cleared their site data reports no page step but still shows up in the server’s. Not clamped, because hiding it would hide the mismatch.');
+  if (seen.length) note.push('Builds reporting: ' + seen.join(' · ') + '. An app build older than the website will not report steps added since it shipped — that looks like a drop-off and is not one.');
+  $('#funnel-note').innerHTML = note.map(esc).join('<br>');
+}
 async function loadGrowth() {
   const r = await fetch('/neerly/admin/growth?key=' + encodeURIComponent(KEY));
   if (!r.ok) return;
@@ -202,7 +249,7 @@ async function load() {
   DATA = await r.json(); render();
 }
 document.querySelectorAll('.filters button').forEach(b => b.addEventListener('click', () => {
-  DAYS = Number(b.dataset.d); document.querySelectorAll('.filters button').forEach(x => x.setAttribute('aria-pressed', x === b)); load();
+  DAYS = Number(b.dataset.d); document.querySelectorAll('.filters button').forEach(x => x.setAttribute('aria-pressed', x === b)); load(); loadFunnel();
 }));
 $('#promo').addEventListener('submit', async (e) => {
   e.preventDefault(); const f = e.target;
@@ -215,4 +262,5 @@ load(); setInterval(load, 5 * 60 * 1000);
 loadAccounts(); setInterval(loadAccounts, 5 * 60 * 1000);
 loadReports(); setInterval(loadReports, 5 * 60 * 1000);
 loadGrowth(); setInterval(loadGrowth, 5 * 60 * 1000);
+loadFunnel(); setInterval(loadFunnel, 5 * 60 * 1000);
 </script></body></html>`;
