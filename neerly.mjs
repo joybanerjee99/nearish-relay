@@ -1564,8 +1564,33 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
   // Each step also gets a '@client' twin, so an iPhone drop-off can be told from a Safari one.
   const FUNNEL_STEPS = ['land', 'buddy', 'signup', 'geo', 'share', 'sent', 'opened', 'again'];
   const FUNNEL_PAGE  = new Set(['land', 'buddy', 'geo', 'sent']);   // the page may report these
+  // v1.1 - what happened when we ASKED for a permission. v1.8 called these the steps that matter
+  // most, because they are where a location app loses people and they are invisible otherwise.
+  //
+  // They are deliberately not members of FUNNEL_STEPS. A refusal is not a stage somebody reached,
+  // so "the share of the step before that got through" would be a meaningless number for one.
+  // They hang off the step they belong to instead, and the dashboard shows them beside it.
+  //
+  // One honest limit, recorded here because it would otherwise look like a gap: for LOCATION the
+  // browser cannot reliably separate "denied" from "dismissed" -- both arrive as geolocation error
+  // code 1 -- so the two are counted together as geo_no. For NOTIFICATIONS they can be separated,
+  // because Notification.requestPermission() resolves to 'denied' for a refusal and 'default' for
+  // a dismissal, so notif_no and notif_skip are genuinely different numbers.
+  const FUNNEL_PERMS = [
+    'geo_no',      // location refused or the prompt dismissed (indistinguishable)
+    'geo_fail',    // permission was fine, no fix came back: timeout, no signal, hardware off
+    'notif_ask',   // we asked for notifications at all
+    'notif_on',    // granted
+    'notif_no',    // refused outright
+    'notif_skip',  // prompt dismissed without answering
+  ];
   // 'signup' keeps its original counter name, from before there was a funnel.
   const funnelKey = (step) => (step === 'signup' ? 'signup' : 'funnel:' + step);
+  function funnelPerm(outcome, client) {
+    if (!FUNNEL_PERMS.includes(outcome)) return;
+    count('funnel:' + outcome);
+    if (client != null) count('funnel:' + outcome + '@' + clientOf(client));
+  }
   function funnel(step, client) {
     if (!FUNNEL_STEPS.includes(step)) return;
     const k = funnelKey(step);
@@ -1678,6 +1703,9 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
       // v1.1 - a funnel step. Only the four the page can honestly know; the rest are counted from
       // the database, where they cannot be lost, replayed or made up by anybody holding the URL.
       if (k === 'funnel' && FUNNEL_PAGE.has(step)) { funnel(step, cl); countBuild(cl, build); }
+      // A permission outcome. Every one of these is something only the page can see, so unlike the
+      // four server-counted steps there is no database to check them against.
+      if (k === 'funnel' && FUNNEL_PERMS.includes(step)) { funnelPerm(step, cl); countBuild(cl, build); }
       if (k === 'visit' && VISIT_PAGES.has(page)) { count('pageview:' + page); if (entry === true) count('visit'); }
       if (typeof c === 'string' && /^[a-z0-9_-]{1,32}$/i.test(c)) count('landing:' + c.toLowerCase()); // a campaign link (?c=…)
       return json(res, 200, { ok: true }), true;
@@ -1803,13 +1831,33 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
         prev = n;
         return row;
       });
+      // The permission outcomes, grouped under the step each one belongs to. 'asked' is what the
+      // rates are taken against, because a refusal only means something against a request.
+      const pv = (k) => tot[funnelKey(k)] || 0;
+      const geoOk = pv('geo'), geoNo = pv('geo_no'), geoFail = pv('geo_fail');
+      const geoAsked = geoOk + geoNo + geoFail;
+      const nAsk = pv('notif_ask'), nOn = pv('notif_on'), nNo = pv('notif_no'), nSkip = pv('notif_skip');
+      const pct = (n, d) => (d ? Math.round((n / d) * 1000) / 10 : null);
+      const perms = {
+        location: {
+          step: 'geo', asked: geoAsked,
+          granted: geoOk, refused: geoNo, failed: geoFail,
+          grantedPct: pct(geoOk, geoAsked), refusedPct: pct(geoNo, geoAsked),
+          note: 'Refused and dismissed cannot be told apart for location: the browser reports both as the same error.',
+        },
+        notifications: {
+          step: 'share', asked: nAsk,
+          granted: nOn, refused: nNo, dismissed: nSkip,
+          grantedPct: pct(nOn, nAsk), refusedPct: pct(nNo, nAsk), dismissedPct: pct(nSkip, nAsk),
+        },
+      };
       // Which app builds are reporting at all, so a store-version lag is not read as a drop-off.
       const builds = {};
       for (const k of Object.keys(tot)) {
         const m = k.match(/^build:([a-z]+):(.+)$/);
         if (m) (builds[m[1]] ||= {})[m[2]] = tot[k];
       }
-      return json(res, 200, { days, steps, builds }), true;
+      return json(res, 200, { days, steps, perms, builds }), true;
     }
     if (p === '/neerly/admin/counts' && M === 'GET') {
       const key = process.env.NEERLY_ADMIN_KEY;

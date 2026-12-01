@@ -60,6 +60,7 @@ form.promo button{justify-self:start;padding:8px 16px;border-radius:999px;border
 <h2>Reports</h2><div class="card"><div class="sub">Sent from Profile → Privacy &amp; safety, or from “Block and report”. Each one is emailed as it arrives; this is the copy that can’t get lost. Newest first, last 200.</div><div class="acct-scroll" id="reports"></div></div>
 <h2>Do people come back?</h2><div class="card"><div class="sub">Still using Neerly at least that many days after signing up. Accounts too new to tell aren’t counted. App Review’s demo accounts are left out; your own test accounts aren’t.</div><div class="acct-scroll" id="retention"></div></div>
 <h2>Getting started</h2><div class="card"><div class="sub">Every step somebody has to get through before Neerly has worked for them, and the share of the step before that got there. Each step counts a person once. “Page” steps are reported by the app or website; “server” steps are counted here, from the database.</div><div id="funnel"></div><div id="funnel-note"></div></div>
+<h2>When we ask for a permission</h2><div class="grid2" id="perms"></div>
 <h2>The share loop</h2><div class="grid2" id="loop"></div>
 <h2>Website</h2><div class="grid2" id="website"></div>
 <h2>Every day</h2><div class="grid2" id="lines"></div>
@@ -205,7 +206,7 @@ const FUNNEL_LABELS = {
 async function loadFunnel() {
   const r = await fetch('/neerly/admin/funnel?key=' + encodeURIComponent(KEY) + '&days=' + DAYS);
   if (!r.ok) return;
-  const { steps, builds } = await r.json();
+  const { steps, builds, perms } = await r.json();
   const first = steps[0]?.n || 0;
   let mixed = false;
   if (!first) { $('#funnel').innerHTML = '<div class="empty">Nobody has opened Neerly in this window yet.</div>'; $('#funnel-note').textContent = ''; return; }
@@ -230,9 +231,32 @@ async function loadFunnel() {
   const note = ['Clearing site data or switching phone re-reports the first step, so it runs a little high and every rate below it a little low. The shape is what to read, not the headcount.'];
   const seen = Object.entries(builds || {}).filter(([, v]) => Object.keys(v).length)
     .map(([c, v]) => c + ' ' + Object.keys(v).sort().join(', '));
+  renderPerms(perms);
   if (mixed) note.push('* Over 100%: a page step counts once per browser, a server step once per account. A reader who cleared their site data reports no page step but still shows up in the server’s. Not clamped, because hiding it would hide the mismatch.');
   if (seen.length) note.push('Builds reporting: ' + seen.join(' · ') + '. An app build older than the website will not report steps added since it shipped — that looks like a drop-off and is not one.');
   $('#funnel-note').innerHTML = note.map(esc).join('<br>');
+}
+// The permission outcomes. Kept out of the funnel table on purpose: a refusal is not a stage
+// somebody reached, so "share of the step before" would be a meaningless number for one.
+function renderPerms(perms) {
+  if (!perms) { $('#perms').innerHTML = ''; return; }
+  const card = (title, sub, asked, rows, foot) => {
+    if (!asked) return '<div class="card"><h3>' + esc(title) + '</h3><div class="sub">' + esc(sub) + '</div><div class="empty">Nobody has been asked yet in this window.</div></div>';
+    const max = Math.max(1, ...rows.map(r => r[1]));
+    return '<div class="card"><h3>' + esc(title) + '</h3><div class="sub">' + esc(sub) + ' · asked ' + fmt(asked) + '</div><div class="bars">' +
+      rows.map(([l, n]) => '<span>' + esc(l) + '</span><span><span class="bar" style="display:block;width:' +
+        (n ? Math.max(1, n / max * 100) : 0) + '%"></span></span><span class="n">' + fmt(n) +
+        (asked ? ' · ' + Math.round(n / asked * 100) + '%' : '') + '</span>').join('') +
+      '</div>' + (foot ? '<div class="sub" style="margin:8px 0 0">' + esc(foot) + '</div>' : '') + '</div>';
+  };
+  const L = perms.location || {}, N = perms.notifications || {};
+  $('#perms').innerHTML =
+    card('Location', 'at the first share', L.asked,
+      [['Gave it, and a fix came back', L.granted || 0], ['Refused or dismissed', L.refused || 0], ['Said yes, no fix came back', L.failed || 0]],
+      L.note) +
+    card('Notifications', 'when Neerly asks', N.asked,
+      [['Turned on', N.granted || 0], ['Refused', N.refused || 0], ['Dismissed the prompt', N.dismissed || 0]],
+      'A dismissal is not a refusal: it is somebody who never answered, and is worth asking again later.');
 }
 async function loadGrowth() {
   const r = await fetch('/neerly/admin/growth?key=' + encodeURIComponent(KEY));
