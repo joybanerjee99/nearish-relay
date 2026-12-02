@@ -2081,7 +2081,7 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
     // Both files must come back as application/json over HTTPS with no redirect.
     // Written with res directly, not json(): that helper adds a serverNow field to every reply,
     // which would turn Android's required top-level array into an object and fail verification.
-    if ((p === '/.well-known/apple-app-site-association' || p === '/.well-known/assetlinks.json') && M === 'GET') {
+    if ((p === '/.well-known/apple-app-site-association' || p === '/.well-known/assetlinks.json') && (M === 'GET' || M === 'HEAD')) {
       const body = p.endsWith('assetlinks.json')
         ? ANDROID_FINGERPRINTS.map((fp) => ({
             relation: ['delegate_permission/common.handle_all_urls'],
@@ -2089,8 +2089,14 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
           }))
         : { applinks: { details: [{ appIDs: [`${IOS_TEAM_ID}.${IOS_BUNDLE_ID}`],
             components: [{ '/': '/neerly/p/*' }, { '/': '/neerly/m/*' }] }] } };
-      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=3600' });
-      res.end(JSON.stringify(body));
+      // v1.1: answer HEAD as well as GET. These two files are fetched by other people's
+      // verifiers, not by our own client, and a 404 to a HEAD probe looks exactly like a missing
+      // file. Nothing is known to verify by HEAD, but the asymmetry is a trap for whoever next
+      // checks these URLs by hand, so it is removed rather than explained.
+      const payload = JSON.stringify(body);
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=3600',
+        'Content-Length': Buffer.byteLength(payload) });
+      res.end(M === 'HEAD' ? '' : payload);
       return;
     }
 
