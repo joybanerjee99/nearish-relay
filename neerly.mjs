@@ -677,6 +677,7 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
     insertRecipient: db.prepare('INSERT OR IGNORE INTO neerly_share_recipients (share_id, email, nickname, view_token, hidden, handle) VALUES (?, ?, ?, ?, ?, ?)'),
     recipients:    db.prepare('SELECT * FROM neerly_share_recipients WHERE share_id = ? ORDER BY id'),
     recipientByView: db.prepare('SELECT * FROM neerly_share_recipients WHERE share_id = ? AND view_token = ?'),
+    recipientByEmail: db.prepare('SELECT * FROM neerly_share_recipients WHERE share_id = ? AND email = ?'),
     markEmailed:   db.prepare('UPDATE neerly_share_recipients SET emailed = 1 WHERE id = ?'),
     pingRecipient: db.prepare('UPDATE neerly_share_recipients SET opened_at = COALESCE(opened_at, ?), last_ping_at = ? WHERE id = ?'),
 
@@ -2913,17 +2914,33 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
         const active = isActive(share);
         const r = url.searchParams.get('r');
         const viewer = url.searchParams.get('v');
+        const au = authUser(req);
         let recipient = null;
         if (r) {
           recipient = q.recipientByView.get(share.id, r);
-          if (recipient && active) {
-            if (!recipient.opened_at) {
-              q.ensureStats.run(share.sender_email); firstOpen(share.sender_email); q.statsWatched.run(share.sender_email); checkBadges(share.sender_email);
-              pushWatching(share, recipLabel(recipient)); // v0.7b: "👀 Mom is watching", even with the phone locked
-            }
-            q.pingRecipient.run(now(), now(), recipient.id);
+        } else if (au && active && au.email !== share.sender_email) {
+          // v1.2 §32.6 — Bug B. Opening a share link while signed in used to leave no trace but a
+          // link-view count and an entry in an in-memory map, so the Watch tab — which is built from
+          // "shares where I am a recipient" — could never list a sender who had reached you by link
+          // rather than by invitation. Navigating away from the link screen then cost you the only
+          // view that showed them, and the link in the SMS was the only way back. So: become a
+          // recipient of the share, the way opening a live meetup link already makes you a member.
+          //
+          // hidden = 1, and no nickname or handle, so the sender learns exactly what they learned
+          // before and no more — "Someone is watching", with the address masked. Telling them who
+          // it is would be friendlier and is deliberately not done here: it is a change to what a
+          // link reveals about the person who opens it, not part of this bug.
+          q.insertRecipient.run(share.id, au.email, null, randToken(12), 1, null); // OR IGNORE: UNIQUE(share_id, email)
+          recipient = q.recipientByEmail.get(share.id, au.email);
+          if (recipient) count('share:adopt');
+        }
+        if (recipient && active) {
+          if (!recipient.opened_at) {
+            q.ensureStats.run(share.sender_email); firstOpen(share.sender_email); q.statsWatched.run(share.sender_email); checkBadges(share.sender_email);
+            pushWatching(share, recipLabel(recipient)); // v0.7b: "👀 Mom is watching", even with the phone locked
           }
-        } else if (viewer && active && /^[A-Za-z0-9_-]{6,40}$/.test(viewer)) {
+          q.pingRecipient.run(now(), now(), recipient.id);
+        } else if (!r && viewer && active && /^[A-Za-z0-9_-]{6,40}$/.test(viewer)) {
           if (!anonViewers.has(share.id)) anonViewers.set(share.id, new Map());
           anonViewers.get(share.id).set(viewer, now());
           if (!anonSeen.has(share.id)) anonSeen.set(share.id, new Set());
