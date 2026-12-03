@@ -19,6 +19,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 import crypto from 'crypto';
 import fs from 'fs';
+import path from 'path';
 import webpush from 'web-push';
 import { previewSvg, previewText, renderPng } from './neerly-preview.mjs';
 import { sendApns, sendFcm, apnsConfigured, fcmConfigured } from './neerly-native-push.mjs'; // v1.0
@@ -35,6 +36,12 @@ const MAX_SHARE_MS      = 4 * 60 * 60 * 1000;        // free cap: 4h total incl.
 const MAX_RECIPIENTS    = 20;
 const REQUEST_COOLDOWN  = 10 * 60 * 1000;            // one "request an update" per person per share per 10 min
 const MAX_BODY          = 32 * 1024;
+// v1.2 §29.4 — photos. The client re-encodes to JPEG at <=1600px before upload, which strips EXIF
+// and GPS for free and converts an iPhone's HEIC on the way; these are the server's own ceilings,
+// because a client is never the thing that enforces a limit.
+const PHOTO_MAX_BYTES   = 600 * 1024;             // one photo, after the client's re-encode
+const PHOTOS_PER_SHARE  = 5;
+const PHOTOS_PER_MEETUP = 20;
 const REQUEST_ANSWER_MS = 24 * 60 * 60 * 1000;       // a share within 24h of a request counts as answering it
 const WEEK_MS           = 7 * 24 * 60 * 60 * 1000;
 // Buddy avatars. v1.1: the pickable buddies are derived from the catalogue in neerly-buddies.mjs,
@@ -213,6 +220,21 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
       at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_neerly_points_share ON neerly_share_points(share_id, id);
+    -- v1.2 §29.4: photos on a share or a meetup. The bytes live on the persistent disk beside the
+    -- database, not in it: they are deleted the moment the share or meetup ends, so an unlink is the
+    -- whole of it and the database stays small enough to back up.
+    CREATE TABLE IF NOT EXISTS neerly_photos (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      file TEXT NOT NULL UNIQUE,
+      share_id INTEGER, meetup_id INTEGER,
+      by_email TEXT NOT NULL,
+      by_name TEXT NOT NULL,
+      bytes INTEGER NOT NULL,
+      reported INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_neerly_photos_share ON neerly_photos(share_id, id);
+    CREATE INDEX IF NOT EXISTS idx_neerly_photos_meetup ON neerly_photos(meetup_id, id);
     -- v0.4: lifetime totals per user. Numbers only, never coordinates.
     CREATE TABLE IF NOT EXISTS neerly_stats (
       email TEXT PRIMARY KEY,
@@ -505,6 +527,36 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
     });
   }
 
+  // v1.2 §29.4: photo upload sends the JPEG as the body, so it cannot go through readBody (which
+  // parses JSON and caps at MAX_BODY = 32 KB). Its own cap is PHOTO_MAX_BYTES.
+  function readRaw(req, max) {
+    return new Promise((resolve, reject) => {
+      const tooBig = () => {
+        // Drain rather than destroy. Destroying the request kills the socket before the 413 can be
+        // written, so the client sees a connection reset instead of being told the photo is too
+        // large -- which is the difference between a message a person can act on and a mystery.
+        req.resume();
+        reject(new HttpError(413, 'That photo is too large'));
+      };
+      const declared = Number(req.headers['content-length'] || 0);
+      if (declared > max) return tooBig();   // refuse before reading a byte, when we are told the size
+      const chunks = [];
+      let n = 0, over = false;
+      req.on('data', (d) => {
+        if (over) return;                    // already refused; keep draining, keep nothing
+        n += d.length;
+        if (n > max) {
+          over = true;
+          tooBig();
+          return;
+        }
+        chunks.push(d);
+      });
+      req.on('end', () => { if (!over) resolve(Buffer.concat(chunks)); });
+      req.on('error', reject);
+    });
+  }
+
   class HttpError extends Error {
     constructor(status, message) { super(message); this.status = status; }
   }
@@ -602,6 +654,19 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
     statsShare:    db.prepare('UPDATE neerly_stats SET shares_sent = shares_sent + 1, streak_weeks = ?, best_streak = MAX(best_streak, ?), last_week = ? WHERE email = ?'),
     statsWatched:  db.prepare('UPDATE neerly_stats SET times_watched = times_watched + 1 WHERE email = ?'),
     statsWatchedN: db.prepare('SELECT times_watched n FROM neerly_stats WHERE email = ?'),
+    // v1.2 §29.4
+    photoAdd:      db.prepare('INSERT INTO neerly_photos (file, share_id, meetup_id, by_email, by_name, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'),
+    photoById:     db.prepare('SELECT * FROM neerly_photos WHERE id = ?'),
+    photosOfShare: db.prepare('SELECT * FROM neerly_photos WHERE share_id = ? ORDER BY id'),
+    photosOfMeet:  db.prepare('SELECT * FROM neerly_photos WHERE meetup_id = ? ORDER BY id'),
+    photoNShare:   db.prepare('SELECT COUNT(*) n FROM neerly_photos WHERE share_id = ?'),
+    photoNMeet:    db.prepare('SELECT COUNT(*) n FROM neerly_photos WHERE meetup_id = ?'),
+    photoDel:      db.prepare('DELETE FROM neerly_photos WHERE id = ?'),
+    photoReport:   db.prepare('UPDATE neerly_photos SET reported = reported + 1 WHERE id = ?'),
+    photoFilesSh:  db.prepare('SELECT file FROM neerly_photos WHERE share_id = ?'),
+    photoFilesMt:  db.prepare('SELECT file FROM neerly_photos WHERE meetup_id = ?'),
+    photoDelShare: db.prepare('DELETE FROM neerly_photos WHERE share_id = ?'),
+    photoDelMeet:  db.prepare('DELETE FROM neerly_photos WHERE meetup_id = ?'),
     statsAnswered: db.prepare('UPDATE neerly_stats SET requests_answered = requests_answered + ? WHERE email = ?'),
     peopleCount:   db.prepare('SELECT COUNT(DISTINCT r.email) n FROM neerly_share_recipients r JOIN neerly_shares s ON s.id = r.share_id WHERE s.sender_email = ?'),
     answerRequests:db.prepare(`UPDATE neerly_update_requests SET answered_at = ? WHERE answered_at IS NULL AND created_at > ?
@@ -810,6 +875,60 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
   }
 
   // Ends a share once: wipes its location and trail, adds its minutes and distance to the lifetime totals.
+  // ── Photos (v1.2 §29.4) ──────────────────────────────────────────────────
+  // Beside the database on the persistent disk (Render: DB_PATH=/var/data/orbyt.db -> /var/data/photos).
+  const PHOTO_DIR = process.env.NEERLY_PHOTO_DIR
+    || path.join(path.dirname(process.env.DB_PATH || 'orbyt.db'), 'photos');
+  try { fs.mkdirSync(PHOTO_DIR, { recursive: true }); }
+  catch (e) { console.warn('[neerly:photos] cannot create', PHOTO_DIR, e.message); }
+  const photoFile = (f) => path.join(PHOTO_DIR, path.basename(f)); // basename: never trust a stored name
+
+  // The spec says GPS and EXIF are stripped. The client re-encodes through a canvas, which drops all
+  // metadata on its own — but a client is not a guarantee, so the bytes are stripped again here.
+  // Everything between the markers is kept; APP1..APP15 (EXIF, XMP, IPTC, the GPS block) and the
+  // comment marker are dropped. Returns null for anything that is not a JPEG, which is a rejection.
+  function stripJpegMeta(buf) {
+    if (buf.length < 4 || buf[0] !== 0xFF || buf[1] !== 0xD8) return null;
+    const out = [buf.subarray(0, 2)];
+    let i = 2;
+    while (i < buf.length - 1) {
+      if (buf[i] !== 0xFF) return null;                       // not where a marker should be
+      const m = buf[i + 1];
+      if (m === 0xFF) { i++; continue; }                      // fill byte
+      if (m >= 0xD0 && m <= 0xD9) { i += 2; continue; }        // standalone markers carry no length
+      if (m === 0xDA) { out.push(buf.subarray(i)); break; }    // start of scan: the rest is image data
+      if (i + 4 > buf.length) return null;
+      const len = buf.readUInt16BE(i + 2);
+      if (len < 2 || i + 2 + len > buf.length) return null;
+      if (!((m >= 0xE1 && m <= 0xEF) || m === 0xFE)) out.push(buf.subarray(i, i + 2 + len));
+      i += 2 + len;
+    }
+    return Buffer.concat(out);
+  }
+
+  function dropPhotoFiles(rows) {
+    for (const r of rows) { try { fs.unlinkSync(photoFile(r.file)); } catch {} }
+  }
+  // Photos are part of the moment, so they end with it.
+  function deleteSharePhotos(shareId) {
+    const rows = q.photoFilesSh.all(shareId);
+    if (!rows.length) return 0;
+    dropPhotoFiles(rows);
+    q.photoDelShare.run(shareId);
+    return rows.length;
+  }
+  function deleteMeetupPhotos(meetupId) {
+    const rows = q.photoFilesMt.all(meetupId);
+    if (!rows.length) return 0;
+    dropPhotoFiles(rows);
+    q.photoDelMeet.run(meetupId);
+    return rows.length;
+  }
+
+  // What a client is told about a photo. Never the email, never the file name on disk.
+  const photoView = (r) => ({ id: r.id, by: r.by_name, at: r.created_at, bytes: r.bytes });
+  const photoList = (rows) => rows.map(photoView);
+
   function finalizeShare(share, endedAt) {
     db.transaction(() => {
       const changed = q.endShare.run(endedAt, share.id).changes;
@@ -823,6 +942,8 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
       }
     })();
     checkBadges(share.sender_email);
+    const gone = deleteSharePhotos(share.id); // v1.2 §29.4: the photos end with the share
+    if (gone) console.log(`[neerly:photos] deleted ${gone} photo(s) with share ${share.token}`);
     anonViewers.delete(share.id);
     anonSeen.delete(share.id);
     reactLimits.delete(share.id);
@@ -1447,6 +1568,10 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
       openAt: meetupOpenAt(m), live: meetupLive(m), allHereAt: m.all_here_at || null,
       hostName: host?.name || 'Someone', isHost: !!viewer && viewer.email === m.host_email, isMember,
       maxMembers: MEETUP_MAX_MEMBERS, memberCount: rows.length, quickMessages: MEETUP_MSGS,
+      // v1.2 §29.4: members see the photos, and only members. A non-member reading a meetup by its
+      // invite link gets an empty list rather than a count that tells them what they are missing.
+      photos: isMember ? photoList(q.photosOfMeet.all(m.id)) : [],
+      photosMax: PHOTOS_PER_MEETUP,
     };
     base.members = rows.filter(r => !viewer || !blocked(viewer.email, r.email)).map(r => {
       const u = q.userByEmail.get(r.email);
@@ -1492,8 +1617,15 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
     }
     count('meetup:arrived');
   }
-  function endMeetupShares(m, t) { for (const s of mq.openShares.all(m.id)) finalizeShare(s, t); }
-  function deleteMeetup(id) { db.transaction(() => { mq.delMembers.run(id); mq.delInvites.run(id); mq.del.run(id); })(); }
+  // Ends the members' shares AND clears the meetup's photos, because a meetup's photos belong to
+   // the meetup, not to any one share. Every path that ends a meetup comes through here (the sweep,
+   // a stale meetup noticed on read, and the host ending it), so this is the one place to do it.
+  function endMeetupShares(m, t) {
+    for (const s of mq.openShares.all(m.id)) finalizeShare(s, t);
+    const gone = deleteMeetupPhotos(m.id); // v1.2 §29.4
+    if (gone) console.log(`[neerly:photos] deleted ${gone} photo(s) with meetup ${m.token}`);
+  }
+  function deleteMeetup(id) { deleteMeetupPhotos(id); db.transaction(() => { mq.delMembers.run(id); mq.delInvites.run(id); mq.del.run(id); })(); }
   function meetupSweep(t) {
     for (const m of mq.toRemind.all(MEETUP_REMIND_MS, t, t)) {
       mq.reminded.run(m.id);
@@ -1949,6 +2081,29 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
       return json(res, 200, { ok: true }), true;
     }
     const me = requireMember(m, u);
+
+    // v1.2 §29.4 — photos in a meetup. Members only, which requireMember above has already settled:
+    // a meetup is a closed group, so unlike a share there is no link-holder to think about.
+    if (action === 'photos' && M === 'GET') {
+      return json(res, 200, { photos: photoList(q.photosOfMeet.all(m.id)) }), true;
+    }
+    if (action === 'photos' && M === 'POST') {
+      if (!meetupLive(m)) return json(res, 410, { error: 'This meetup has ended' }), true;
+      if ((q.photoNMeet.get(m.id)?.n || 0) >= PHOTOS_PER_MEETUP)
+        return json(res, 409, { error: `A meetup can hold ${PHOTOS_PER_MEETUP} photos` }), true;
+      const raw = await readRaw(req, PHOTO_MAX_BYTES);
+      const clean = stripJpegMeta(raw);
+      if (!clean) return json(res, 400, { error: 'That photo wasn’t an image we could read' }), true;
+      const file = crypto.randomBytes(16).toString('hex') + '.jpg';
+      try { fs.writeFileSync(photoFile(file), clean); }
+      catch (e) {
+        console.warn('[neerly:photos] write failed:', e.message);
+        return json(res, 500, { error: 'Couldn’t save that photo' }), true;
+      }
+      q.photoAdd.run(file, null, m.id, u.email, u.name || 'Someone', clean.length, now());
+      count('photo:add:meetup');
+      return json(res, 200, { photos: photoList(q.photosOfMeet.all(m.id)) }), true;
+    }
 
     if (action === 'go' && M === 'POST') {
       if (!meetupLive(m)) throw new HttpError(410, 'This meetup has ended');
@@ -2690,6 +2845,61 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
       if (await meetupRoute(req, res, url, p, M)) return;
     }
 
+    // ---- One photo (v1.2 §29.4) ----
+    // The bytes, a delete, and a report. Holding the share link is what authorises seeing a photo,
+    // the same thing that authorises seeing the map, so there is nothing new to sign in to.
+    const pm = p.match(/^\/neerly\/photos\/(\d+)(?:\/(report|delete))?$/);
+    if (pm) {
+      const id = Number(pm[1]);
+      const sub = pm[2];
+      const row = q.photoById.get(id);
+      if (!row) throw new HttpError(404, 'That photo is gone');
+      const share = row.share_id ? q.shareById.get(row.share_id) : null;
+      const meet = row.meetup_id ? mq.byId.get(row.meetup_id) : null;
+      // A share photo is authorised by holding the link. A meetup photo is not: a meetup is a closed
+      // group, so it takes an account that is actually in it.
+      const byLink = () => !!share && url.searchParams.get('t') === share.token;
+      const byMembership = () => {
+        if (!meet) return false;
+        const who = authUser(req);
+        return !!(who && mq.member.get(meet.id, who.email));
+      };
+      const maySee = () => byLink() || byMembership();
+
+      if (!sub && M === 'GET') {
+        if (!maySee()) throw new HttpError(404, 'That photo is gone');
+        let buf;
+        try { buf = fs.readFileSync(photoFile(row.file)); }
+        catch { throw new HttpError(404, 'That photo is gone'); }
+        res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': buf.length,
+          'Cache-Control': 'private, max-age=300' });
+        res.end(buf);
+        return;
+      }
+      // A POST and not a DELETE, deliberately. The website and this relay are different origins,
+      // and the CORS headers here allow GET, POST and OPTIONS — so a cross-origin DELETE is refused
+      // by the browser before it is ever sent. Every other ending in this API is a POST action
+      // (/stop, /arrived, /report), so this follows them rather than widening what CORS permits.
+      if (sub === 'delete' && M === 'POST') {
+        // Whoever added it, or whoever owns the share it is on.
+        const u = requireUser(req);
+        const owner = (share && share.sender_email === u.email) || (meet && meet.host_email === u.email);
+        if (u.email !== row.by_email && !owner) throw new HttpError(404, 'That photo is gone');
+        try { fs.unlinkSync(photoFile(row.file)); } catch {}
+        q.photoDel.run(id);
+        count('photo:del');
+        return json(res, 200, { photos: share ? photoList(q.photosOfShare.all(share.id)) : meet ? photoList(q.photosOfMeet.all(meet.id)) : [] });
+      }
+      if (sub === 'report' && M === 'POST') {
+        // Anyone holding the link can report, signed in or not: the point is that it is easy.
+        if (!maySee()) throw new HttpError(404, 'That photo is gone');
+        q.photoReport.run(id);
+        count('photo:report');
+        console.warn(`[neerly:photos] photo ${id} reported (${share ? 'share ' + share.token : 'meetup ' + (meet && meet.token)})`);
+        return json(res, 200, { ok: true });
+      }
+    }
+
     // ---- Share sub-routes ----
     const m = p.match(/^\/neerly\/shares\/([A-Za-z0-9_-]{8,64})(?:\/([a-z-]+))?$/);
     if (m) {
@@ -2750,6 +2960,9 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
             summary: active ? null : { minutes: shareSummary(share).minutes, distanceM: Math.round(share.distance_m || 0) },
           },
           // Lets the expired screen pre-fill the email of a recipient we already know.
+          // v1.2 §29.4: the photos ride along with the poll the watcher already makes, so a photo
+          // added mid-share appears without a second request and without anything to refresh.
+          photos: photoList(q.photosOfShare.all(share.id)),
           recipient: recipient ? { email: recipient.email, nickname: recipient.nickname } : null,
         });
       }
@@ -2898,6 +3111,34 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
       // Deliberately NOT merged into /stop. To a watcher the two mean different things: arriving is
       // reassurance, stopping is withdrawal. Somebody ending a share quietly -- which is a thing
       // Neerly must stay safe for -- should never be made to send a celebration they did not mean.
+      // v1.2 §29.4 — photos on a share. The sender adds them; anyone holding the link can see them.
+      if (action === 'photos' && M === 'GET') {
+        const share = q.shareByToken.get(token);
+        if (!share) throw new HttpError(404, 'This link doesn’t match a share');
+        return json(res, 200, { photos: photoList(q.photosOfShare.all(share.id)) });
+      }
+      if (action === 'photos' && M === 'POST') {
+        const u = requireUser(req);
+        const share = loadOwnedShare(token, u);
+        if (!isActive(share)) return json(res, 410, { error: 'This share has already ended' });
+        if ((q.photoNShare.get(share.id)?.n || 0) >= PHOTOS_PER_SHARE)
+          return json(res, 409, { error: `A share can hold ${PHOTOS_PER_SHARE} photos` });
+        const raw = await readRaw(req, PHOTO_MAX_BYTES);
+        // The client re-encodes through a canvas, so this should already be a clean JPEG. Strip it
+        // again anyway, and refuse anything that is not one: a client is not a guarantee.
+        const clean = stripJpegMeta(raw);
+        if (!clean) return json(res, 400, { error: 'That photo wasn’t an image we could read' });
+        const file = crypto.randomBytes(16).toString('hex') + '.jpg';
+        try { fs.writeFileSync(photoFile(file), clean); }
+        catch (e) {
+          console.warn('[neerly:photos] write failed:', e.message);
+          return json(res, 500, { error: 'Couldn’t save that photo' });
+        }
+        q.photoAdd.run(file, share.id, null, u.email, u.name || 'Someone', clean.length, now());
+        count('photo:add');
+        return json(res, 200, { photos: photoList(q.photosOfShare.all(share.id)) });
+      }
+
       if (action === 'arrived' && M === 'POST') {
         const u = requireUser(req);
         const share = loadOwnedShare(token, u);
