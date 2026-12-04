@@ -1787,6 +1787,14 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
   const PAGE_EVENTS = new Set(['postcard:made', 'postcard:shared', 'quickstart:used', 'repeat:used', 'share:sheet', 'share:copy', 'invite:sheet', 'invite:copy', 'how:view', 'how:getstarted', 'promo:tap', 'appstore:tap']);
   const VISIT_PAGES = new Set(['how', 'privacy', 'terms', 'support', 'delete-account', 'press', 'store']); // the info pages on neerly.net (neerly-assets/visit.js)
   const eventLimits = new Map(); // ip -> { n, at }
+  // v1.5 §35.3 — contact matching is an account-enumeration oracle by nature: whatever answers
+  // "does this address have an account" lets anybody holding it probe arbitrary addresses. So it is
+  // deliberately expensive to use at scale. Signed in, email confirmed, small batches, and a hard
+  // ceiling on how many addresses one account can ask about in a day.
+  const MATCH_BATCH_MAX    = 50;    // addresses per request
+  const MATCH_CALLS_HOUR   = 20;    // requests per account per hour
+  const MATCH_ADDRS_DAY    = 500;   // addresses per account per day
+  const matchLimits = new Map();    // email -> { calls, callsAt, addrs, addrsAt }
   // v1.0: marketing content that can change without an app update (a promo line on the share screen, etc.).
   const contentGet = () => { try { return JSON.parse(metaGet('content') || '{}'); } catch { return {}; } };
 
@@ -2671,6 +2679,58 @@ export function createNeerly({ db, resend, appUrl, fromEmail }) {
       if (e === u.email) throw new HttpError(400, 'That’s your own email');
       q.upsertContact.run(u.email, e, nick, now(), 1);
       return json(res, 200, { contact: contactOut(q.contactByEmail.get(u.email, e)), contacts: contactsFor(u.email) });
+    }
+
+    // v1.5 §35.2 — which of these addresses already have a Neerly account.
+    //
+    // The page sends ONLY the addresses the user picked, never the address book. Bulk-uploading a
+    // contact list to look for matches would be disclosing other people's data on behalf of someone
+    // who cannot consent for them, and one extra tap avoids it entirely (§35.3).
+    //
+    // Expect a low hit rate and do not treat that as a fault: an account is identified by email and
+    // username, there is no phone number in the schema, and most address-book cards carry a phone
+    // and no email. Phone matching would need verified phone numbers on accounts, which is a larger
+    // project than this one and is deliberately not here.
+    if (p === '/neerly/contacts/match' && M === 'POST') {
+      const u = requireUser(req);
+      // Confirming an email costs a round trip, which is most of what makes bulk abuse tedious.
+      if (!u.email_verified_at) return json(res, 403, { error: 'Confirm your email to find people you know', needsVerify: true });
+
+      const t0 = now();
+      const lim = matchLimits.get(u.email) || { calls: 0, callsAt: t0, addrs: 0, addrsAt: t0 };
+      if (t0 - lim.callsAt > 3600000) { lim.calls = 0; lim.callsAt = t0; }
+      if (t0 - lim.addrsAt > 86400000) { lim.addrs = 0; lim.addrsAt = t0; }
+
+      const body = await readBody(req);
+      const asked = Array.isArray(body?.emails) ? body.emails : [];
+      if (asked.length > MATCH_BATCH_MAX) throw new HttpError(400, `Too many at once — ${MATCH_BATCH_MAX} is the most`);
+
+      // De-duplicate and drop anything that is not an address before any counting, so a caller
+      // cannot burn somebody else's quota with rubbish or spend their own on repeats.
+      const seen = new Set();
+      for (const raw of asked) {
+        const e = norm(raw);
+        if (isEmail(e) && e !== u.email) seen.add(e);
+      }
+      const emails = [...seen];
+
+      lim.calls++;
+      lim.addrs += emails.length;
+      matchLimits.set(u.email, lim);
+      if (matchLimits.size > 5000) matchLimits.clear();
+      if (lim.calls > MATCH_CALLS_HOUR)  return json(res, 429, { error: 'Too many looks for now. Try again later.' }), true;
+      if (lim.addrs > MATCH_ADDRS_DAY)   return json(res, 429, { error: 'That is a lot of looking for one day. Try again tomorrow.' }), true;
+
+      // Matches only. Never a per-address yes/no, and never an echo of what was asked: an absent
+      // address is simply absent, which is what stops the answer being a clean oracle reading.
+      const matches = [];
+      for (const e of emails) {
+        const f = q.userByEmail.get(e);
+        if (!f || f.email === u.email || blocked(u.email, f.email)) continue;
+        matches.push({ email: f.email, name: f.name, username: f.username || null, avatar: f.avatar || null });
+      }
+      count('contacts:match');
+      return json(res, 200, { matches, asked: emails.length });
     }
 
     if (p === '/neerly/contacts/delete' && M === 'POST') {
